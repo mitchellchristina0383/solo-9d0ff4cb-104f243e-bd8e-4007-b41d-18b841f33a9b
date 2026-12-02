@@ -27,6 +27,8 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 
+from app.log_collection import MAX_RULES, AuditInputError, audit_log_collection
+
 SELF_BASE_URL = os.getenv("SELF_BASE_URL", "http://127.0.0.1:8000")
 
 SIDECAR_NAME = os.getenv("SIDECAR_NAME", "log-sidecar")
@@ -114,6 +116,91 @@ class ValidateCpuPayload(BaseModel):
     pod: dict
     cpu_limit_millicores: int = Field(ge=0)
     behavior: Behavior = Field(default_factory=Behavior)
+
+
+# --------------------------------------------------------------------------- #
+# 日志采集规则审计: 请求模型
+# --------------------------------------------------------------------------- #
+class AppLogPaths(BaseModel):
+    container: str = Field(min_length=1, description="应用容器名 (须存在于 Pod 中)")
+    paths: list[str] = Field(
+        min_length=1,
+        description="该应用容器要采集的日志绝对路径 (应用容器内视角)",
+    )
+
+
+class CollectionRule(BaseModel):
+    name: str = Field(min_length=1, description="规则名称, 同一请求内唯一")
+    path: str = Field(
+        min_length=1,
+        description=(
+            "边车容器内的绝对路径模式; '*' 匹配任意字符但不跨目录('/'), "
+            "其余字符按字面匹配"
+        ),
+    )
+    required: bool = Field(default=False, description="标记为必留, 方案中不得停用")
+
+
+class LogCollectionAuditRequest(BaseModel):
+    pod: dict = Field(description="提交的 Pod 清单, 须含日志边车容器与 emptyDir 卷")
+    sidecar_container: str = Field(
+        default=SIDECAR_NAME,
+        min_length=1,
+        description="日志边车容器的名称",
+    )
+    app_logs: list[AppLogPaths] = Field(
+        min_length=1, description="各应用容器要采集的日志绝对路径"
+    )
+    rules: list[CollectionRule] = Field(
+        max_length=MAX_RULES, description=f"采集规则, 最多 {MAX_RULES} 条"
+    )
+
+    model_config = {
+        "json_schema_extra": {
+            "examples": [
+                {
+                    "pod": {
+                        "metadata": {"name": "ledger-api"},
+                        "spec": {
+                            "volumes": [
+                                {"name": "app-logs", "emptyDir": {}},
+                            ],
+                            "containers": [
+                                {
+                                    "name": "app",
+                                    "image": "registry.example.com/ledger-api:1.0",
+                                    "volumeMounts": [
+                                        {
+                                            "name": "app-logs",
+                                            "mountPath": "/var/log/app",
+                                            "subPath": "logs",
+                                        }
+                                    ],
+                                },
+                                {
+                                    "name": "log-sidecar",
+                                    "image": "fluent/fluent-bit:2.2",
+                                    "volumeMounts": [
+                                        {"name": "app-logs", "mountPath": "/collect"},
+                                        {"name": "app-logs", "mountPath": "/alias"},
+                                    ],
+                                },
+                            ],
+                        },
+                    },
+                    "sidecar_container": "log-sidecar",
+                    "app_logs": [
+                        {"container": "app", "paths": ["/var/log/app/app.log"]}
+                    ],
+                    "rules": [
+                        {"name": "app-direct", "path": "/collect/logs/app.log"},
+                        {"name": "app-alias", "path": "/alias/logs/app.log"},
+                        {"name": "sweep", "path": "/collect/logs/*.log", "required": True},
+                    ],
+                }
+            ]
+        }
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -353,6 +440,29 @@ def _response(
     if accepted:
         resp["final_manifest"] = final_manifest
     return resp
+
+
+@app.post(
+    "/audit/log-collection",
+    summary="找出可停用的日志采集规则(只读)",
+)
+async def audit_collection(req: LogCollectionAuditRequest) -> dict:
+    """在保留全部必留规则的前提下, 让每个提交文件恰好被采集一次.
+
+    - 只处理 emptyDir 目录挂载, 支持 subPath; 多层挂载点以最深者为准;
+    - 文件身份按 (卷名, 卷内路径) 识别; 同一文件经边车多条挂载路径命中算多次;
+    - 可行时返回可停用规则清单与每个文件保留的边车采集路径;
+    - 无解时返回逐文件的规则命中明细.
+    """
+    try:
+        return audit_log_collection(
+            pod=req.pod,
+            app_logs=[entry.model_dump() for entry in req.app_logs],
+            rules=[rule.model_dump() for rule in req.rules],
+            sidecar_container_name=req.sidecar_container,
+        )
+    except AuditInputError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @app.get("/", include_in_schema=False)
